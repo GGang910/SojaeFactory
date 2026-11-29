@@ -419,14 +419,21 @@ function sortedEntries(book) {
     return list.sort((a, b) => rank(a) - rank(b) || (b.order ?? 0) - (a.order ?? 0) || (a.uid ?? 0) - (b.uid ?? 0));
 }
 
-// Token count with ST's current tokenizer (what the lorebook editor shows)
+// Token count with ST's current tokenizer (what the lorebook editor shows).
+// Cached per text: lorebook entries and the persona are re-counted on every render and request otherwise.
+const tokenCache = new Map();
 async function countTokens(text) {
-    const c = ctx();
+    const str = String(text ?? '');
+    if (tokenCache.has(str)) return tokenCache.get(str);
+    let n;
     try {
-        return await c.getTokenCountAsync(String(text ?? ''));
+        n = await ctx().getTokenCountAsync(str);
     } catch {
-        return Math.ceil(String(text ?? '').length / 3);
+        return Math.ceil(str.length / 3);
     }
+    if (tokenCache.size > 2000) tokenCache.clear();
+    tokenCache.set(str, n);
+    return n;
 }
 
 async function getWorldInfoText() {
@@ -880,7 +887,6 @@ async function runGeneration(opts = {}) {
         toastr.info('이미 소재를 뽑는 중이에요. 잠시만요!', '소재공장');
         return;
     }
-    const c = ctx();
     const s = getSettings();
     const kind = s.mode === 'arc' ? 'arc' : (opts.rerollOf ? (opts.rerollOf.kind ?? 'story') : (opts.kind ?? 'story'));
     opts = { ...opts, kind };
@@ -995,13 +1001,15 @@ async function copyText(text) {
     toastr.info('복사했어요', '소재공장');
 }
 
-// Copy only the short directive (what actually goes into the AI prompt)
+// Copy only the short directive (what actually goes into the AI prompt).
+// 깡캐 concepts are a title plus detail lines, so the title is part of the text.
 function itemToText(x) {
+    if (x.details) return `${x.title}\n${x.directive || ''}`.trim();
     return x.directive || x.title;
 }
 
 function cloneItem(x) {
-    return { id: newId(), title: x.title, directive: x.directive };
+    return { id: newId(), title: x.title, directive: x.directive, ...(x.details ? { details: [...x.details] } : {}) };
 }
 
 function sameItem(a, b) {
@@ -1036,7 +1044,6 @@ async function confirmPopup(text) {
 
 // ---------- Actions ----------
 function saveToLibrary(x) {
-    const s = getSettings();
     const scope = libraryScope === 'bot' && getBotKey() ? 'bot' : 'global';
     const lib = getLibrary(scope);
     if (lib.some(p => sameItem(p, x))) {
@@ -1076,11 +1083,6 @@ function actionBtn(iconName, label, onClick, extraClass = '') {
 
 // Open/closed state of collapsible blocks (world info entry list), kept for the session
 const openSections = new Set();
-
-// Notify the enclosing section that its value changed
-function notifyChange(fromEl) {
-    fromEl.closest('.sjf-sec')?.dispatchEvent(new Event('sjf-change'));
-}
 
 function renderCard(x, actions, { num = null, fresh = false } = {}) {
     return el('div', { class: 'sjf-card', 'data-id': x.id },
@@ -1326,7 +1328,6 @@ function renderResults() {
 function renderLibrary() {
     const root = document.getElementById('sjf_tab_library');
     if (!root) return;
-    const s = getSettings();
     const hasBot = !!getBotKey();
     const scope = libraryScope === 'bot' && hasBot ? 'bot' : 'global';
     const lib = getLibrary(scope);
@@ -1628,10 +1629,19 @@ function referenceSwitches(withPersona) {
         const label = () => (cfg.book ? `${cfg.book} · ${cfg.uids?.length ?? 0}개 항목` : '로어북을 골라주세요');
         const sub = el('small', { text: label() });
         const foldTitle = el('span', { text: `로어북·항목 고르기 · ${label()}` });
-        const fold = el('details', { class: 'sjf-wi-fold', open: openSections.has('wi-fold') || undefined },
-            el('summary', {}, icon('fa-book'), foldTitle, icon('fa-chevron-down sjf-sec-chevron')),
-            buildWorldPicker(() => { sub.textContent = label(); foldTitle.textContent = `로어북·항목 고르기 · ${label()}`; }));
-        fold.addEventListener('toggle', () => { fold.open ? openSections.add('wi-fold') : openSections.delete('wi-fold'); });
+        const fold = el('details', { class: 'sjf-wi-fold' },
+            el('summary', {}, icon('fa-book'), foldTitle, icon('fa-chevron-down sjf-sec-chevron')));
+        // Built on first open only: it loads the lorebook and counts every entry
+        let built = false;
+        const build = () => {
+            if (built) return;
+            built = true;
+            fold.append(buildWorldPicker(() => { sub.textContent = label(); foldTitle.textContent = `로어북·항목 고르기 · ${label()}`; }));
+        };
+        fold.addEventListener('toggle', () => {
+            if (fold.open) { build(); openSections.add('wi-fold'); } else openSections.delete('wi-fold');
+        });
+        if (openSections.has('wi-fold')) { build(); fold.open = true; }
         fold.hidden = cfg.enabled === false;
         rows.push(sw('월드인포 참고', sub, cfg.enabled !== false, v => { cfg.enabled = v; fold.hidden = !v; }));
         rows.push(fold);
@@ -1729,7 +1739,7 @@ function renderPersonaResults() {
                 : x.directive ? el('div', { class: 'sjf-card-directive', text: x.directive }) : null,
             el('div', { class: 'sjf-actions' },
                 actionBtn('fa-star', '보관', () => saveToLibrary(x)),
-                actionBtn('fa-copy', '복사', () => copyText(`${x.title}\n${x.directive || ''}`.trim())),
+                actionBtn('fa-copy', '복사', () => copyText(itemToText(x))),
                 rerollingId === x.id
                     ? actionBtn('fa-stop', '멈추기', cancelGeneration)
                     : actionBtn('fa-rotate', '리롤', () => runPersonaGeneration({ rerollOf: x }))))),
@@ -1771,6 +1781,11 @@ function pickRow(label, options, isOn, onToggle, custom = null) {
         });
     }
     draw();
+    // Start the strip at the first picked chip so a selection past the edge is still visible
+    requestAnimationFrame(() => {
+        const first = chips.querySelector('.sjf-chip.on');
+        if (first && first.offsetLeft + first.offsetWidth > chips.clientWidth) chips.scrollLeft = first.offsetLeft - 8;
+    });
     // PC: the mouse wheel scrolls a long chip row sideways until it reaches the end
     chips.addEventListener('wheel', (e) => {
         const max = chips.scrollWidth - chips.clientWidth;
@@ -2053,7 +2068,6 @@ function onChatChanged() {
         saveSettings();
     }
 
-    const d = getChatData();
     loadModeResults();
     loadPersonaResults();
     freshPersonaIds = new Set();
